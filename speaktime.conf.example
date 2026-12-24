@@ -1,0 +1,30 @@
+# irlp-speaktime settings. Copy to speaktime.conf; lines are KEY=value.
+
+NODE=4594
+CALLSIGN=K6ADS
+
+# 12 or 24
+HOUR_FORMAT=12
+
+# Top-of-the-hour announcement (time, then ID): yes or no.
+# It always stays quiet when the node is disabled or linked, and when COS or PTT
+# is active. The schedule itself is a systemd timer: sudo ./install.sh --timer on
+HOURLY=yes
+
+# Quiet hours for the hourly announcement, 24-hour HH:MM. Leave both empty for none.
+# Example: QUIET_START=22:00 and QUIET_END=07:00 speaks 07:00 through 21:00.
+QUIET_START=
+QUIET_END=
+
+# flite voice (see `flite -lv`).
+VOICE=slt
+
+# Speed: above 1.0 is slower. 1.0 is flite's natural pace.
+SPEED=1.15
+
+# Loudness: 1.0 is flite's own level, 2.0 is about twice as loud (+6 dB).
+# Peaks are rounded off rather than clipped; above about 3.0 it starts to sound harsh.
+VOLUME=2.0
+
+# Say something else for the ID. Empty = built from NODE and CALLSIGN.
+ID_TEXT=

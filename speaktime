@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""irlp-speaktime - spoken time, date and ID for an IRLP node.
+
+Python 3 standard library only. Speech comes from flite; keying and playback go
+through IRLP's own wavplay script, so it behaves like any other IRLP announcement.
+
+  speaktime time      "The time is eight twenty two P M."
+  speaktime date      date, then ID
+  speaktime full      time, date, then ID
+  speaktime hourly    time, then ID - for the scheduler; stays quiet in quiet
+                      hours, when the node is disabled or linked, and when
+                      COS or PTT is active
+  speaktime status    show what the hourly run would see right now
+
+  --dry-run           print what would be said (and why not), key nothing
+  --at "YYYY-MM-DD HH:MM"   pretend it is this moment
+"""
+import argparse
+import array
+import datetime
+import fcntl
+import getpass
+import math
+import os
+import subprocess
+import sys
+import time
+import wave
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+try:
+    with open(os.path.join(HERE, "VERSION")) as _f:
+        VERSION = _f.read().strip()
+except OSError:
+    VERSION = "unknown"
+
+DEFAULTS = {
+    "NODE": "4594",
+    "CALLSIGN": "K6ADS",
+    "HOUR_FORMAT": "12",        # 12 or 24
+    "HOURLY": "yes",            # yes/no - top-of-the-hour announcement
+    "QUIET_START": "",          # HH:MM, both empty = no quiet hours
+    "QUIET_END": "",
+    "VOICE": "slt",             # a voice from `flite -lv`
+    "SPEED": "1.15",            # flite duration_stretch: >1 slower, <1 faster
+    "VOLUME": "2.0",            # loudness: 1.0 = as flite makes it, 2.0 = +6 dB
+    "ID_TEXT": "",              # override the spoken ID sentence entirely
+    "IRLP_ENV": "/home/irlp/custom/environment",
+    "IRLP_USER": "repeater",
+}
+
+ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+        "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+        "sixteen", "seventeen", "eighteen", "nineteen"]
+TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+        "eighty", "ninety"]
+ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth",
+       "eight": "eighth", "nine": "ninth", "twelve": "twelfth"}
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Sunday"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+          "August", "September", "October", "November", "December"]
+
+
+def number(n):
+    """0..99 as words."""
+    if n < 20:
+        return ONES[n]
+    t, u = divmod(n, 10)
+    return TENS[t] + (" " + ONES[u] if u else "")
+
+
+def ordinal(n):
+    """1..31 as words: first, twenty third, thirtieth."""
+    words = number(n).split()
+    last = words[-1]
+    if last in ORD:
+        last = ORD[last]
+    elif last.endswith("y"):
+        last = last[:-1] + "ieth"
+    else:
+        last += "th"
+    return " ".join(words[:-1] + [last])
+
+
+def time_text(now, fmt):
+    h, m = now.hour, now.minute
+    if fmt == "24":
+        hh = number(h) if h >= 10 else "zero " + ONES[h]
+        if m == 0:
+            # 00:00 "zero hundred hours", 08:00 "zero eight hundred hours"
+            hh = "zero" if h == 0 else hh
+            mm = "hundred"
+        elif m < 10:
+            mm = "oh " + ONES[m]
+        else:
+            mm = number(m)
+        return "The time is %s %s hours." % (hh, mm)
+    h12 = h % 12 or 12
+    ampm = "A M" if h < 12 else "P M"
+    if m == 0:
+        mm = "o'clock"
+    elif m < 10:
+        mm = "oh " + ONES[m]
+    else:
+        mm = number(m)
+    return "The time is %s %s %s." % (number(h12), mm, ampm)
+
+
+def date_text(now):
+    return "%s, %s %s." % (DAYS[now.weekday()], MONTHS[now.month - 1],
+                           ordinal(now.day))
+
+
+def node_words(node):
+    """4594 -> forty five ninety four. Anything else digit by digit."""
+    if len(node) == 4 and node.isdigit() and node[0] != "0":
+        a, b = int(node[:2]), int(node[2:])
+        if b == 0:
+            tail = "hundred"
+        elif b < 10:
+            tail = "oh " + ONES[b]
+        else:
+            tail = number(b)
+        return number(a) + " " + tail
+    return " ".join(ONES[int(c)] if c.isdigit() else c for c in node)
+
+
+def id_text(cfg):
+    if cfg["ID_TEXT"]:
+        return cfg["ID_TEXT"]
+    call = " ".join(ONES[int(c)] if c.isdigit() else c.upper()
+                    for c in cfg["CALLSIGN"] if c.isalnum())
+    return "This is I R L P, %s. %s." % (node_words(cfg["NODE"]), call)
+
+
+def phrase(mode, now, cfg):
+    fmt = cfg["HOUR_FORMAT"]
+    if mode == "time":
+        parts = [time_text(now, fmt)]
+    elif mode == "date":
+        parts = [date_text(now), id_text(cfg)]
+    elif mode == "full":
+        parts = [time_text(now, fmt), date_text(now), id_text(cfg)]
+    else:  # hourly
+        parts = [time_text(now, fmt), id_text(cfg)]
+    return " ".join(parts)
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    try:
+        with open(path) as f:
+            for ln, line in enumerate(f, 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                key, sep, val = line.partition("=")
+                key = key.strip()
+                if not sep or key not in DEFAULTS:
+                    sys.exit("%s line %d: unknown setting %r" % (path, ln, key))
+                cfg[key] = val.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    if cfg["HOUR_FORMAT"] not in ("12", "24"):
+        sys.exit("HOUR_FORMAT must be 12 or 24")
+    for k in ("QUIET_START", "QUIET_END"):
+        if cfg[k]:
+            parse_hhmm(cfg[k], k)
+    if bool(cfg["QUIET_START"]) != bool(cfg["QUIET_END"]):
+        sys.exit("set both QUIET_START and QUIET_END, or neither")
+    for k, lo, hi in (("SPEED", 0.5, 3.0), ("VOLUME", 0.1, 8.0)):
+        try:
+            ok = lo <= float(cfg[k]) <= hi
+        except ValueError:
+            ok = False
+        if not ok:
+            sys.exit("%s must be a number from %s to %s" % (k, lo, hi))
+    return cfg
+
+
+def parse_hhmm(s, name="time"):
+    try:
+        h, m = s.split(":")
+        t = datetime.time(int(h), int(m))
+    except ValueError:
+        sys.exit("%s must be HH:MM, got %r" % (name, s))
+    return t
+
+
+def in_quiet_hours(now, cfg):
+    if not cfg["QUIET_START"]:
+        return False
+    start, end = parse_hhmm(cfg["QUIET_START"]), parse_hhmm(cfg["QUIET_END"])
+    t = now.time().replace(second=0, microsecond=0)
+    if start <= end:
+        return start <= t < end
+    return t >= start or t < end      # window crosses midnight
+
+
+IRLP_VARS = ("SCRIPT", "BIN", "AUDIO", "RUN", "LOCAL")
+
+
+def irlp_env(cfg):
+    """IRLP's directory variables: from our environment if IRLP started us
+    (DTMF), otherwise by sourcing IRLP's environment file (scheduler)."""
+    if all(os.environ.get(v) for v in IRLP_VARS):
+        return {v: os.environ[v] for v in IRLP_VARS}
+    cmd = 'source "$1" >/dev/null 2>&1; for v in %s; do echo "${!v}"; done' \
+          % " ".join(IRLP_VARS)
+    try:
+        out = subprocess.run(["bash", "-c", cmd, "_", cfg["IRLP_ENV"]],
+                             capture_output=True, text=True, timeout=15,
+                             stdin=subprocess.DEVNULL).stdout.split("\n")
+    except (OSError, subprocess.SubprocessError):
+        out = []
+    env = dict(zip(IRLP_VARS, out))
+    if len(out) < len(IRLP_VARS) or not all(env.get(v) for v in IRLP_VARS):
+        return None
+    return env
+
+
+def node_state(cfg, env, samples=1):
+    """What the hourly run looks at. Values are None when not knowable."""
+    st = {"enabled": None, "linked": None, "cos": None, "ptt": None}
+    if not env:
+        return st
+    st["enabled"] = os.path.exists(os.path.join(env["LOCAL"], "enable"))
+    st["linked"] = os.path.exists(os.path.join(env["LOCAL"], "active"))
+    # IRLP's cosstate / pttstate exit 0 when the line is inactive, non-zero when
+    # active (COS = someone is transmitting into the node, PTT = node is keyed).
+    # Sampled a few times so a pause between words does not read as "idle".
+    for i in range(samples):
+        if i:
+            time.sleep(0.5)
+        for key, prog in (("cos", "cosstate"), ("ptt", "pttstate")):
+            try:
+                rc = subprocess.run(
+                    [os.path.join(env["BIN"], prog)], timeout=5,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL).returncode
+            except (OSError, subprocess.SubprocessError):
+                continue
+            st[key] = bool(st[key]) or rc != 0
+    return st
+
+
+def hourly_block(now, cfg, st):
+    """Reason the scheduled announcement must stay quiet, or None."""
+    if cfg["HOURLY"].lower() not in ("yes", "on", "true", "1"):
+        return "hourly announcements are switched off (HOURLY)"
+    if in_quiet_hours(now, cfg):
+        return "quiet hours %s-%s" % (cfg["QUIET_START"], cfg["QUIET_END"])
+    if st["enabled"] is None:
+        return "cannot read IRLP state"
+    if not st["enabled"]:
+        return "node is disabled"
+    if st["linked"]:
+        return "node is linked"
+    if st["cos"] is None or st["ptt"] is None:
+        return "cannot read COS/PTT"
+    if st["cos"]:
+        return "local activity (COS active)"
+    if st["ptt"]:
+        return "node is transmitting (PTT active)"
+    return None
+
+
+def amplify(path, gain):
+    """Scale a 16-bit WAV in place. Peaks are rounded off (soft limit above 70%
+    of full scale) instead of clipping, so gain above 1 raises loudness cleanly."""
+    if abs(gain - 1.0) < 0.01:
+        return
+    with wave.open(path, "rb") as w:
+        params = w.getparams()
+        if params.sampwidth != 2:
+            return
+        data = array.array("h", w.readframes(params.nframes))
+    if sys.byteorder == "big":
+        data.byteswap()
+    knee, room, tanh = 0.7, 0.3, math.tanh
+    g = gain / 32768.0
+    out = array.array("h", bytes(2 * len(data)))
+    for i, x in enumerate(data):
+        v = x * g
+        a = v if v >= 0 else -v
+        if a > knee:
+            a = knee + room * tanh((a - knee) / room)
+            v = a if v >= 0 else -a
+        out[i] = int(v * 32767)
+    if sys.byteorder == "big":
+        out.byteswap()
+    with wave.open(path, "wb") as w:
+        w.setparams(params)
+        w.writeframes(out.tobytes())
+
+
+def timer_state():
+    try:
+        r = subprocess.run(["systemctl", "is-enabled", "irlp-speaktime.timer"],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() or "not installed"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def speak(text, cfg, env):
+    wav = os.path.join(env["RUN"], "irlp-speaktime.wav")
+    lock = open(os.path.join(env["RUN"], "irlp-speaktime.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another announcement is already playing; skipped")
+        return 0
+    try:
+        r = subprocess.run(["flite", "-voice", cfg["VOICE"], "--setf",
+                            "duration_stretch=" + cfg["SPEED"],
+                            "-t", text, "-o", wav],
+                           stdin=subprocess.DEVNULL)
+        if r.returncode != 0 or not os.path.exists(wav):
+            print("flite failed (is it installed? is VOICE valid?)")
+            return 1
+        try:
+            amplify(wav, float(cfg["VOLUME"]))
+        except (OSError, wave.Error, EOFError) as e:
+            print("volume step skipped: %s" % e)
+        # wavplay takes names relative to $AUDIO, without the .wav ending
+        name = os.path.relpath(wav[:-4], env["AUDIO"])
+        cmd = ('[ -n "$IRLPDIR" ] || source "$1" >/dev/null 2>&1; '
+               'exec "$2/wavplay" "$3"')
+        return subprocess.run(["bash", "-c", cmd, "_", cfg["IRLP_ENV"],
+                               env["SCRIPT"], name],
+                              stdin=subprocess.DEVNULL).returncode
+    finally:
+        try:
+            os.remove(wav)
+        except OSError:
+            pass
+        lock.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="speaktime", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["time", "date", "full", "hourly", "status"])
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--at", metavar="WHEN")
+    ap.add_argument("--config", default=os.path.join(HERE, "speaktime.conf"))
+    ap.add_argument("--version", action="version", version=VERSION)
+    a = ap.parse_args()
+
+    cfg = load_config(a.config)
+    if a.at:
+        try:
+            now = datetime.datetime.strptime(a.at, "%Y-%m-%d %H:%M")
+        except ValueError:
+            sys.exit('--at wants "YYYY-MM-DD HH:MM"')
+    else:
+        now = datetime.datetime.now()
+
+    env = irlp_env(cfg)
+
+    if a.mode == "status":
+        st = node_state(cfg, env)
+        print("irlp-speaktime %s   %s" % (VERSION, now.strftime("%Y-%m-%d %H:%M")))
+        print("IRLP environment : %s" % ("found" if env else "NOT FOUND"))
+        for k in ("enabled", "linked"):
+            print("%-17s: %s" % (k, {None: "unknown", True: "yes", False: "no"}[st[k]]))
+        act = {None: "unknown", True: "ACTIVE", False: "idle"}
+        print("COS (local rx)   : %s" % act[st["cos"]])
+        print("PTT (node tx)    : %s" % act[st["ptt"]])
+        print("hourly timer     : %s" % timer_state())
+        print("quiet hours      : %s" % ("%s-%s%s" % (cfg["QUIET_START"], cfg["QUIET_END"],
+              " (now inside)" if in_quiet_hours(now, cfg) else "") if cfg["QUIET_START"] else "off"))
+        why = hourly_block(now, cfg, st)
+        print("hourly right now : %s" % ("would stay quiet - " + why if why else "would speak"))
+        print('hourly would say : "%s"' % phrase("hourly", now, cfg))
+        return 0
+
+    text = phrase(a.mode, now, cfg)
+    if a.mode == "hourly":
+        why = hourly_block(now, cfg, node_state(cfg, env, samples=5))
+        if why:
+            print("staying quiet: " + why)
+            if a.dry_run:
+                print('would otherwise say: "%s"' % text)
+            return 0
+    if a.dry_run:
+        print('would say: "%s"' % text)
+        return 0
+    if not env:
+        sys.exit("cannot read IRLP environment from " + cfg["IRLP_ENV"])
+    if getpass.getuser() != cfg["IRLP_USER"]:
+        sys.exit("run as the IRLP user:  sudo -u %s %s %s"
+                 % (cfg["IRLP_USER"], os.path.join(HERE, "speaktime"), a.mode))
+    return speak(text, cfg, env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
