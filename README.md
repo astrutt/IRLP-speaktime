@@ -9,8 +9,8 @@ Status: 0.1.1, installed and speaking on one live node (Raspberry Pi 2, Debian 1
 IRLP). Not yet tried on any other node.
 
 It is new code, written to replace the `speaktime` and `speakdate` scripts that have
-circulated among node owners since the early 2000s, which keep their word recordings in
-places current IRLP installs no longer look.
+circulated among node owners since the early 2000s, K6ADS in this era wrote an 
+early version or the first version. It was long since broken on modern nodes, this makes it functional again. 
 
 ## What it says
 
