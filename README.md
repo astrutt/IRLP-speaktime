@@ -126,4 +126,4 @@ checks the wording, quiet hours and the stay-quiet rules. Needs no node and no f
 
 ## License
 
-Not chosen yet.
+MIT. See [LICENSE](LICENSE).
