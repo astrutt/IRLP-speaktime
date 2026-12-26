@@ -28,3 +28,7 @@ VOLUME=2.0
 
 # Say something else for the ID. Empty = built from NODE and CALLSIGN.
 ID_TEXT=
+
+# Write one line to IRLP's own log (log/messages) each time this keys the
+# transmitter, so the log and irlp-dash show why the node transmitted.
+IRLP_LOG=yes

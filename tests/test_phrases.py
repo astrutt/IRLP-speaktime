@@ -66,4 +66,23 @@ assert "cannot" in st.hourly_block(at(9, 0), cfg, dict(ok, cos=None))
 assert "quiet" in st.hourly_block(at(23, 0), q, ok)
 assert "off" in st.hourly_block(at(9, 0), dict(cfg, HOURLY="no"), ok)
 assert "cannot" in st.hourly_block(at(9, 0), cfg, dict(ok, enabled=None))
+
+# IRLP log line: IRLP's own format, appended, never created, can be switched off
+import tempfile
+with tempfile.TemporaryDirectory() as t:
+    os.makedirs(os.path.join(t, "log")); os.makedirs(os.path.join(t, "local"))
+    logf = os.path.join(t, "log", "messages")
+    open(logf, "w").write("Dec 01 2026 08:08:49 -0500 decode: DTMF = 9050\n")
+    st.irlp_log(cfg, {"LOCAL": "/nowhere/local", "LOGFILE": logf}, st.LOG_WHY["hourly"])
+    st.irlp_log(cfg, {"LOCAL": os.path.join(t, "local"), "LOGFILE": ""}, st.LOG_WHY["time"])
+    st.irlp_log(dict(cfg, IRLP_LOG="no"), {"LOCAL": "x", "LOGFILE": logf}, "not written")
+    st.irlp_log(cfg, None, "no environment")
+    st.irlp_log(cfg, {"LOCAL": "x", "LOGFILE": logf + ".missing"}, "x")
+    assert not os.path.exists(logf + ".missing")
+    got = open(logf).read().splitlines()
+    assert len(got) == 3, got
+    stamp = r"^\w{3} \d\d \d{4} \d\d:\d\d:\d\d [+-]\d{4} speaktime: "
+    assert re.match(stamp + "hourly time announcement$", got[1]), got[1]
+    assert re.match(stamp + "time requested$", got[2]), got[2]
+assert set(st.LOG_WHY) == {"hourly", "time", "date", "full"}
 print("OK - %d phrases checked" % n)

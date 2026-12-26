@@ -109,6 +109,14 @@ The last one keys the radio.
 
 The service log shows either nothing (it spoke) or the reason it stayed quiet.
 
+## IRLP log
+
+Each time it keys the transmitter it appends one line to IRLP's own log
+(`$LOGFILE`, normally `/home/irlp/log/messages`), in the same format IRLP's scripts use:
+`speaktime: hourly time announcement`, or `time requested`, `date requested`, `time and date requested`.
+That is what lets irlp-dash (0.6.0 and later) show the reason beside a transmission.
+Nothing is written when it stays quiet. `IRLP_LOG=no` in the settings switches it off.
+
 ## Tests
 
     python3 tests/test_phrases.py

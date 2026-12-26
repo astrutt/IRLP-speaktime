@@ -47,6 +47,7 @@ DEFAULTS = {
     "ID_TEXT": "",              # override the spoken ID sentence entirely
     "IRLP_ENV": "/home/irlp/custom/environment",
     "IRLP_USER": "repeater",
+    "IRLP_LOG": "yes",          # one line in IRLP's log per transmission
 }
 
 ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
@@ -199,25 +200,48 @@ def in_quiet_hours(now, cfg):
 
 
 IRLP_VARS = ("SCRIPT", "BIN", "AUDIO", "RUN", "LOCAL")
+LOG_NAME = "speaktime"                 # how our lines are marked in IRLP's log
 
 
 def irlp_env(cfg):
     """IRLP's directory variables: from our environment if IRLP started us
     (DTMF), otherwise by sourcing IRLP's environment file (scheduler)."""
     if all(os.environ.get(v) for v in IRLP_VARS):
-        return {v: os.environ[v] for v in IRLP_VARS}
+        env = {v: os.environ[v] for v in IRLP_VARS}
+        env["LOGFILE"] = os.environ.get("LOGFILE", "")
+        return env
+    names = IRLP_VARS + ("LOGFILE",)
     cmd = 'source "$1" >/dev/null 2>&1; for v in %s; do echo "${!v}"; done' \
-          % " ".join(IRLP_VARS)
+          % " ".join(names)
     try:
         out = subprocess.run(["bash", "-c", cmd, "_", cfg["IRLP_ENV"]],
                              capture_output=True, text=True, timeout=15,
                              stdin=subprocess.DEVNULL).stdout.split("\n")
     except (OSError, subprocess.SubprocessError):
         out = []
-    env = dict(zip(IRLP_VARS, out))
+    env = dict(zip(names, out))
     if len(out) < len(IRLP_VARS) or not all(env.get(v) for v in IRLP_VARS):
         return None
     return env
+
+
+def irlp_log(cfg, env, msg):
+    """One line in IRLP's own log (log/messages), written the way IRLP's
+    scripts write theirs, so the log and irlp-dash show why the node keyed."""
+    if not env or cfg["IRLP_LOG"].lower() not in ("yes", "on", "true", "1"):
+        return
+    path = env.get("LOGFILE") or os.path.join(
+        os.path.dirname(env["LOCAL"].rstrip("/")), "log", "messages")
+    line = "%s %s: %s\n" % (time.strftime("%b %d %Y %H:%M:%S %z"), LOG_NAME, msg)
+    try:
+        # append only, never create: a wrong path must not invent a log file
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, line.encode("ascii", "replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def node_state(cfg, env, samples=1):
@@ -304,7 +328,11 @@ def timer_state():
         return "unknown"
 
 
-def speak(text, cfg, env):
+LOG_WHY = {"hourly": "hourly time announcement", "time": "time requested",
+           "date": "date requested", "full": "time and date requested"}
+
+
+def speak(text, cfg, env, why):
     wav = os.path.join(env["RUN"], "irlp-speaktime.wav")
     lock = open(os.path.join(env["RUN"], "irlp-speaktime.lock"), "w")
     try:
@@ -328,6 +356,7 @@ def speak(text, cfg, env):
         name = os.path.relpath(wav[:-4], env["AUDIO"])
         cmd = ('[ -n "$IRLPDIR" ] || source "$1" >/dev/null 2>&1; '
                'exec "$2/wavplay" "$3"')
+        irlp_log(cfg, env, why)
         return subprocess.run(["bash", "-c", cmd, "_", cfg["IRLP_ENV"],
                                env["SCRIPT"], name],
                               stdin=subprocess.DEVNULL).returncode
@@ -394,7 +423,7 @@ def main():
     if getpass.getuser() != cfg["IRLP_USER"]:
         sys.exit("run as the IRLP user:  sudo -u %s %s %s"
                  % (cfg["IRLP_USER"], os.path.join(HERE, "speaktime"), a.mode))
-    return speak(text, cfg, env)
+    return speak(text, cfg, env, LOG_WHY[a.mode])
 
 
 if __name__ == "__main__":

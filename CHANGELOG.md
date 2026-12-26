@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 - 2026-12-26
+- Each transmission now leaves one line in IRLP's own log (`log/messages`), in IRLP's
+  format and marked `speaktime:`, so the log and irlp-dash show why the node keyed up.
+  `IRLP_LOG=no` switches it off. Nothing is logged when it stays quiet.
+
 ## 0.1.1 - 2026-12-23
 - `VOLUME` setting: raises loudness with a soft limit instead of clipping. Default 2.0.
 - Default `SPEED` is now 1.15 (a little slower than flite's natural pace).
